@@ -3,6 +3,7 @@ package realdebrid
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/robofuse/robofuse/internal/config"
 	"github.com/robofuse/robofuse/internal/logger"
@@ -21,6 +22,7 @@ type Client struct {
 	// HTTP clients with different rate limiters
 	generalClient  *request.Client
 	torrentsClient *request.Client
+	mediaClient    *request.Client // dedicated client for /streaming/mediaInfos (short timeout, no retries)
 
 	logger zerolog.Logger
 	config *config.Config
@@ -48,12 +50,16 @@ func New(cfg *config.Config) *Client {
 		torrentsRL = rate.NewLimiter(rate.Limit(0.4), 1) // ~25 req/min
 	}
 
-	// General client for most endpoints
+	// General client for most endpoints.
+	// MaxRetries is kept low (2) because UnrestrictLink has its own
+	// app-level retry with longer, jittered backoff for 503/429.
+	// Doubling up HTTP-level and app-level retries would amplify load
+	// when the RD API is already struggling.
 	generalClient := request.New(
 		request.WithHeaders(headers),
 		request.WithRateLimiter(generalRL),
 		request.WithLogger(log),
-		request.WithMaxRetries(5),
+		request.WithMaxRetries(2),
 		request.WithRetryableStatus(429, 502, 503),
 	)
 
@@ -62,8 +68,18 @@ func New(cfg *config.Config) *Client {
 		request.WithHeaders(headers),
 		request.WithRateLimiter(torrentsRL),
 		request.WithLogger(log),
-		request.WithMaxRetries(5),
+		request.WithMaxRetries(2),
 		request.WithRetryableStatus(429, 502, 503),
+	)
+
+	// Media info client — short timeout, no retries. /streaming/mediaInfos
+	// either responds quickly or not at all (503 = metadata unavailable).
+	mediaClient := request.New(
+		request.WithHeaders(headers),
+		request.WithRateLimiter(generalRL),
+		request.WithLogger(log),
+		request.WithMaxRetries(0),
+		request.WithTimeout(10*time.Second),
 	)
 
 	return &Client{
@@ -71,6 +87,7 @@ func New(cfg *config.Config) *Client {
 		APIKey:         cfg.Token,
 		generalClient:  generalClient,
 		torrentsClient: torrentsClient,
+		mediaClient:    mediaClient,
 		logger:         log,
 		config:         cfg,
 	}

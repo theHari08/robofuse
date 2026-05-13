@@ -11,6 +11,9 @@ logs/
 /robofuse
 dist/
 
+# Go build cache
+.gocache/
+
 # macOS
 .DS_Store
 
@@ -32,3 +35,4 @@ __pycache__/
 # Separate repos
 ptt-go/
 inspiration/
+test/

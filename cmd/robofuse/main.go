@@ -1,99 +1,114 @@
 package main
 
 import (
-	"flag"
+	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/robofuse/robofuse/internal/config"
+	"github.com/robofuse/robofuse/internal/health"
 	"github.com/robofuse/robofuse/internal/logger"
+	"github.com/robofuse/robofuse/internal/metrics"
 	"github.com/robofuse/robofuse/pkg/sync"
+	"github.com/spf13/cobra"
 )
 
-var version = "1.1.2"
+var version = "2.0.0-dev"
+
+var (
+	cfgPath          string
+	logLevel         string
+	rebuildOrganized bool
+)
 
 func main() {
-	// Define flags
-	var (
-		configPath string
-		logLevel   string
-		showHelp   bool
-		showVer    bool
-	)
-
-	flag.StringVar(&configPath, "config", "", "Path to config file")
-	flag.StringVar(&configPath, "c", "", "Path to config file (shorthand)")
-	flag.StringVar(&logLevel, "log-level", "", "Log level (debug, info, warn, error)")
-	flag.BoolVar(&showHelp, "help", false, "Show help")
-	flag.BoolVar(&showHelp, "h", false, "Show help (shorthand)")
-	flag.BoolVar(&showVer, "version", false, "Show version")
-	flag.BoolVar(&showVer, "v", false, "Show version (shorthand)")
-
-	flag.Parse()
-
-	if showVer {
-		fmt.Printf("robofuse v%s\n", version)
-		os.Exit(0)
+	rootCmd := &cobra.Command{
+		Use:   "robofuse",
+		Short: "Real-Debrid STRM file generator",
+		Long: `robofuse generates .strm files from Real-Debrid torrents for use
+with media players like Infuse, Jellyfin, and Emby.`,
+		Version: version,
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			if logLevel != "" {
+				logger.SetLogLevel(logLevel)
+			}
+			return nil
+		},
 	}
 
-	if showHelp || len(flag.Args()) == 0 {
-		printUsage()
-		os.Exit(0)
-	}
+	rootCmd.PersistentFlags().StringVarP(&cfgPath, "config", "c", "", "Path to config file")
+	rootCmd.PersistentFlags().StringVar(&logLevel, "log-level", "", "Log level (debug, info, warn, error)")
+	rootCmd.PersistentFlags().BoolVar(&rebuildOrganized, "rebuild-organized", false, "Delete organized directory and tracking database to force a full rebuild")
 
-	command := strings.ToLower(flag.Arg(0))
+	rootCmd.AddCommand(&cobra.Command{
+		Use:   "run",
+		Short: "Run sync once and exit",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			startObservabilityServer()
+			cfg, err := config.Load(cfgPath)
+			if err != nil {
+				return err
+			}
+			config.SetInstance(cfg)
+			printBanner()
+			runSync(cfg, false)
+			return nil
+		},
+	})
 
-	// Load configuration
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
+	rootCmd.AddCommand(&cobra.Command{
+		Use:   "watch",
+		Short: "Run sync continuously",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			startObservabilityServer()
+			cfg, err := config.Load(cfgPath)
+			if err != nil {
+				return err
+			}
+			config.SetInstance(cfg)
+			printBanner()
+			runWatch(cfg)
+			return nil
+		},
+	})
+
+	rootCmd.AddCommand(&cobra.Command{
+		Use:   "dry-run",
+		Short: "Preview changes without making them",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			startObservabilityServer()
+			cfg, err := config.Load(cfgPath)
+			if err != nil {
+				return err
+			}
+			config.SetInstance(cfg)
+			printBanner()
+			runSync(cfg, true)
+			return nil
+		},
+	})
+
+	if err := rootCmd.Execute(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
 
-	// Set up logging
-	if logLevel != "" {
-		logger.SetLogLevel(logLevel)
-	} else if cfg.LogLevel != "" {
-		logger.SetLogLevel(cfg.LogLevel)
-	}
-	logger.SetLogPath(cfg.CacheDir)
-	config.SetInstance(cfg)
-
-	log := logger.Default()
-
-	// Print banner
-	if logger.IsTTY() && logger.IsInfoEnabled() {
-		printBanner()
-	}
-
-	switch command {
-	case "run":
-		log.Info().Msg("run | mode=once dry=false")
-		if logger.IsInfoEnabled() && logger.IsTTY() {
-			fmt.Println()
+func startObservabilityServer() {
+	go func() {
+		mux := http.NewServeMux()
+		mux.Handle("/healthz", health.Handler())
+		mux.Handle("/metrics", metrics.Handler())
+		if err := http.ListenAndServe("127.0.0.1:9090", mux); err != nil {
+			fmt.Fprintf(os.Stderr, "Observability server disabled: %v\n", err)
 		}
-		runSync(cfg, false)
-
-	case "watch":
-		log.Info().Msgf("run | mode=watch interval=%ds", cfg.WatchModeInterval)
-		if logger.IsInfoEnabled() && logger.IsTTY() {
-			fmt.Println()
-		}
-		runWatch(cfg)
-
-	case "dry-run", "dryrun":
-		log.Info().Msg("run | mode=once dry=true")
-		if logger.IsInfoEnabled() && logger.IsTTY() {
-			fmt.Println()
-		}
-		runSync(cfg, true)
-
-	default:
-		fmt.Fprintf(os.Stderr, "Unknown command: %s\n", command)
-		printUsage()
-		os.Exit(1)
-	}
+	}()
 }
 
 func printBanner() {
@@ -109,70 +124,97 @@ func printBanner() {
 	fmt.Println(banner)
 }
 
-func printUsage() {
-	fmt.Printf(`robofuse v%s - Real-Debrid STRM file generator
-
-Usage: robofuse [options] <command>
-
-Commands:
-  run       Run sync once and exit
-  watch     Run sync continuously in watch mode
-  dry-run   Show what would happen without making changes
-
-Options:
-  -c, --config <path>    Path to config file
-  --log-level <level>    Log level (debug, info, warn, error)
-  -v, --version          Show version
-  -h, --help             Show this help
-
-Examples:
-  robofuse run
-  robofuse --config /path/to/config.json watch
-  robofuse dry-run
-`, version)
-}
-
 func runSync(cfg *config.Config, dryRun bool) {
 	log := logger.Default()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if rebuildOrganized && !dryRun {
+		fmt.Println("Rebuilding organized library from scratch...")
+
+		cwd, err := os.Getwd()
+		if err != nil {
+			fmt.Printf("WARNING: cannot determine working directory: %v\n", err)
+		}
+		allowedBases := []string{cwd, "/data", "/config"}
+
+		safeRemoveAll := func(path string) {
+			if path == "" {
+				return
+			}
+			absPath, err := filepath.Abs(path)
+			if err != nil {
+				fmt.Printf("WARNING: cannot resolve path %s — skipping\n", path)
+				return
+			}
+			ok := false
+			for _, base := range allowedBases {
+				resolvedBase, err := filepath.EvalSymlinks(base)
+				if err != nil {
+					continue
+				}
+				rel, err := filepath.Rel(resolvedBase, absPath)
+				if err != nil {
+					continue
+				}
+				if !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != ".." {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				fmt.Printf("WARNING: %s is outside safe paths — skipping rebuild for safety\n", absPath)
+				return
+			}
+			fmt.Printf("  Removing: %s\n", path)
+			os.RemoveAll(path)
+		}
+
+		safeRemoveAll(cfg.OrganizedDir)
+		safeRemoveAll(cfg.TrackingFile)
+	}
 
 	service := sync.New(cfg)
-	result, err := service.Run(dryRun)
+	result, err := service.Run(ctx, dryRun)
 	if err != nil {
-		log.Error().Err(err).Msg("Sync failed")
-		os.Exit(1)
+		if errors.Is(err, context.Canceled) {
+			fmt.Println("\nShutdown signal received — gracefully stopping...")
+		} else {
+			log.Error().Err(err).Msg("Sync failed")
+		}
+		service.WaitForProbes()
+		log.Info().Msg("Shutdown complete")
+		if !errors.Is(err, context.Canceled) {
+			os.Exit(1)
+		}
+		return
 	}
+	service.WaitForProbes()
+	log.Info().Msg("Shutdown complete")
 
 	summary := sync.FormatSummary(result, sync.SummaryOptions{
 		DryRun:     dryRun,
 		IncludeOrg: cfg.PttRename && !dryRun,
 	})
-
-	if logger.IsInfoEnabled() {
-		if logger.IsTTY() {
-			fmt.Println()
-		}
-		log.Info().Msg(summary)
-	} else {
-		if logger.IsTTY() {
-			fmt.Println()
-		}
-		switch logger.GetLogLevel() {
-		case "error":
-			log.Error().Msg(summary)
-		case "warn":
-			log.Warn().Msg(summary)
-		default:
-			log.Info().Msg(summary)
-		}
-	}
+	log.Info().Msg(summary)
 }
 
 func runWatch(cfg *config.Config) {
 	log := logger.Default()
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
 
 	service := sync.New(cfg)
-	if err := service.Watch(); err != nil {
+	if err := service.Watch(ctx); err != nil {
+		if errors.Is(err, context.Canceled) {
+			log.Info().Msg("Watch mode shut down gracefully")
+			service.WaitForProbes()
+			return
+		}
 		log.Error().Err(err).Msg("Watch mode failed")
+		service.WaitForProbes()
 		os.Exit(1)
 	}
+	service.WaitForProbes()
+	log.Info().Msg("Watch mode shut down gracefully")
 }
