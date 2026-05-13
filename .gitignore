@@ -6,6 +6,7 @@ library/
 library-organized/
 logs/
 *.log
+matcher/
 
 # Binary
 /robofuse

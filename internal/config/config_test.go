@@ -10,11 +10,13 @@ func TestLoadBasicConfig(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("ROBOFUSE_CONFIG", "")
 	t.Setenv("ROBOFUSE_TOKEN", "")
+	t.Setenv("ROBOFUSE_TORBOX_API_KEY", "")
+	t.Setenv("ROBOFUSE_TORBOX_TOKEN", "")
 	t.Setenv("ROBOFUSE_LOG_LEVEL", "")
 	t.Setenv("ROBOFUSE_METADATA_LANGUAGES", "")
 
 	configPath := filepath.Join(dir, "config.json")
-	data := []byte(`{"token":"test-real-debrid-token"}` + "\n")
+	data := []byte(`{"token":"test-real-debrid-token","torbox_api_key":"test-torbox-key"}` + "\n")
 	if err := os.WriteFile(configPath, data, 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
@@ -25,6 +27,9 @@ func TestLoadBasicConfig(t *testing.T) {
 	}
 	if cfg.Token != "test-real-debrid-token" {
 		t.Fatalf("Token = %q, want %q", cfg.Token, "test-real-debrid-token")
+	}
+	if cfg.TorboxAPIKey != "test-torbox-key" {
+		t.Fatalf("TorboxAPIKey = %q, want %q", cfg.TorboxAPIKey, "test-torbox-key")
 	}
 	if cfg.Path != dir {
 		t.Fatalf("Path = %q, want %q", cfg.Path, dir)
@@ -41,6 +46,7 @@ func TestLoadEnvVarOverride(t *testing.T) {
 	}
 
 	t.Setenv("ROBOFUSE_TOKEN", "env-token")
+	t.Setenv("ROBOFUSE_TORBOX_API_KEY", "env-torbox-key")
 	t.Setenv("ROBOFUSE_LOG_LEVEL", "debug")
 	t.Setenv("ROBOFUSE_METADATA_LANGUAGES", "")
 
@@ -51,8 +57,59 @@ func TestLoadEnvVarOverride(t *testing.T) {
 	if cfg.Token != "env-token" {
 		t.Fatalf("Token = %q, want env override %q", cfg.Token, "env-token")
 	}
+	if cfg.TorboxAPIKey != "env-torbox-key" {
+		t.Fatalf("TorboxAPIKey = %q, want env override %q", cfg.TorboxAPIKey, "env-torbox-key")
+	}
 	if cfg.LogLevel != "debug" {
 		t.Fatalf("LogLevel = %q, want env override %q", cfg.LogLevel, "debug")
+	}
+}
+
+func TestLoadTorboxTokenEnvAlias(t *testing.T) {
+	dir := t.TempDir()
+
+	configPath := filepath.Join(dir, "config.json")
+	data := []byte(`{"token":"file-token","torbox_api_key":"file-torbox-key"}` + "\n")
+	if err := os.WriteFile(configPath, data, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	t.Setenv("ROBOFUSE_TORBOX_API_KEY", "")
+	t.Setenv("ROBOFUSE_TORBOX_TOKEN", "alias-torbox-key")
+	t.Setenv("ROBOFUSE_METADATA_LANGUAGES", "")
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.TorboxAPIKey != "alias-torbox-key" {
+		t.Fatalf("TorboxAPIKey = %q, want alias override %q", cfg.TorboxAPIKey, "alias-torbox-key")
+	}
+}
+
+func TestLoadTorboxOnlyConfig(t *testing.T) {
+	dir := t.TempDir()
+
+	configPath := filepath.Join(dir, "config.json")
+	data := []byte(`{"torbox_api_key":"torbox-only-key"}` + "\n")
+	if err := os.WriteFile(configPath, data, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	t.Setenv("ROBOFUSE_TOKEN", "")
+	t.Setenv("ROBOFUSE_TORBOX_API_KEY", "")
+	t.Setenv("ROBOFUSE_TORBOX_TOKEN", "")
+	t.Setenv("ROBOFUSE_METADATA_LANGUAGES", "")
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.HasRealDebrid() {
+		t.Fatalf("HasRealDebrid() = true, want false")
+	}
+	if !cfg.HasTorBox() {
+		t.Fatalf("HasTorBox() = false, want true")
 	}
 }
 

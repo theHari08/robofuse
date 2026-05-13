@@ -37,7 +37,7 @@ Rewritten from the ground up in **Go**, robofuse is designed for speed, efficien
 
 ### Prerequisites
 
-- **Real-Debrid Account**: You need an API token from your [Real-Debrid Account Panel](https://real-debrid.com/apitoken).
+- **Debrid Account**: You need a Real-Debrid API token from your [Real-Debrid Account Panel](https://real-debrid.com/apitoken), a TorBox API key from TorBox settings, or both.
 - **Install method**: Choose [Docker (recommended)](#install-docker), [Binary](#install-binary), or [Go Run](#install-go-run).
 - **Go version**: `1.21+` is required only for [Go Run](#install-go-run).
 
@@ -128,7 +128,8 @@ Edit `config.json` to customize robofuse:
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `token` | string | **Required** | Your Real-Debrid API Token. |
+| `token` | string | Required if `torbox_api_key` is empty | Your Real-Debrid API Token. |
+| `torbox_api_key` | string | Required if `token` is empty | Your TorBox API key. Stored and loaded from config like the Real-Debrid token; can also be set with `ROBOFUSE_TORBOX_API_KEY`. |
 | `output_dir` | string | `./library` | Where raw STRM files will be generated. |
 | `organized_dir` | string | `./library-organized` | Where renamed/organized STRM files will be placed if `ptt_rename` is set to `true`. |
 | `cache_dir` | string | `./cache` | Directory for storing state/cache. |
@@ -145,6 +146,9 @@ Edit `config.json` to customize robofuse:
 
 > [!TIP]
 > The default rate limits are conservative and tuned for stability. You can raise them (for example `600+` general and `100+` concurrent), but results vary by library size and current Real-Debrid load.
+
+> [!NOTE]
+> If both `token` and `torbox_api_key` are configured, robofuse syncs both providers into the same output library. TorBox STRM files use TorBox `requestdl` permalinks, which redirect to fresh CDN links when opened.
 
 > [!IMPORTANT]
 > Don't delete `library`, `library-organized`, or `cache` by hand. These folders are part of the state/tracking system. If you need to reset, stop the service, back up what you need, then clear them intentionally.

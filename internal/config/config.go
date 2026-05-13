@@ -18,7 +18,8 @@ var instance *Config
 
 // Config holds the application configuration
 type Config struct {
-	Token string `json:"token"`
+	Token        string `json:"token"`
+	TorboxAPIKey string `json:"torbox_api_key"`
 	// Deprecated when ptt_rename=true. Use OrganizedDir instead.
 	OutputDir          string `json:"output_dir"`
 	OrganizedDir       string `json:"organized_dir"`
@@ -58,10 +59,10 @@ type Config struct {
 	MatcherDictionaryDir string            `json:"matcher_dictionary_dir"`
 
 	// TMDB integration
-	TMDBAPIKey             string                 `json:"tmdb_api_key"`              // TheMovieDB API v3 key for metadata + renaming
-	TmdbLanguages          []string               `json:"tmdb_languages"`            // search languages in priority order (default ["en"])
-	MetadataLanguages      []string               `json:"metadata_languages"`        // display metadata languages in priority order (default ["en-US"])
-	MetadataLanguagePolicy MetadataLanguagePolicy `json:"metadata_language_policy"`  // optional display metadata rules by origin
+	TMDBAPIKey             string                 `json:"tmdb_api_key"`             // TheMovieDB API v3 key for metadata + renaming
+	TmdbLanguages          []string               `json:"tmdb_languages"`           // search languages in priority order (default ["en"])
+	MetadataLanguages      []string               `json:"metadata_languages"`       // display metadata languages in priority order (default ["en-US"])
+	MetadataLanguagePolicy MetadataLanguagePolicy `json:"metadata_language_policy"` // optional display metadata rules by origin
 
 	// Filename templates
 	MovieNameTemplate   string `json:"movie_name_template"`   // e.g. "{title} ({year}) [{resolution} {hdr}]"
@@ -223,6 +224,7 @@ func (m MatchingConfig) ToMatcherConfig(languages []string) *matcher.Config {
 func defaults() *Config {
 	return &Config{
 		Token:              "",
+		TorboxAPIKey:       "",
 		OutputDir:          "./library",
 		OrganizedDir:       "./library-organized",
 		CacheDir:           "./cache",
@@ -356,8 +358,8 @@ func Load(configPath string) (*Config, error) {
 
 // Validate checks the configuration for required fields and sane bounds.
 func (c *Config) Validate() error {
-	if c.Token == "" || c.Token == "YOUR_RD_API_TOKEN" {
-		return fmt.Errorf("Real-Debrid API token is required")
+	if !c.HasRealDebrid() && !c.HasTorBox() {
+		return fmt.Errorf("either Real-Debrid API token or TorBox API key is required")
 	}
 
 	if c.ConcurrentRequests < 1 || c.ConcurrentRequests > 100 {
@@ -396,6 +398,16 @@ func (c *Config) Validate() error {
 	}
 
 	return nil
+}
+
+// HasRealDebrid reports whether a usable Real-Debrid token is configured.
+func (c *Config) HasRealDebrid() bool {
+	return c.Token != "" && c.Token != "YOUR_RD_API_TOKEN"
+}
+
+// HasTorBox reports whether a usable TorBox API key is configured.
+func (c *Config) HasTorBox() bool {
+	return c.TorboxAPIKey != "" && c.TorboxAPIKey != "YOUR_TORBOX_API_KEY"
 }
 
 // SetInstance sets the global config instance.
@@ -526,6 +538,8 @@ func (c *Config) applyEnvOverrides() {
 
 	// Core settings
 	envStr("ROBOFUSE_TOKEN", &c.Token)
+	envStr("ROBOFUSE_TORBOX_TOKEN", &c.TorboxAPIKey)
+	envStr("ROBOFUSE_TORBOX_API_KEY", &c.TorboxAPIKey)
 	envStr("ROBOFUSE_OUTPUT_DIR", &c.OutputDir)
 	envStr("ROBOFUSE_ORGANIZED_DIR", &c.OrganizedDir)
 	envStr("ROBOFUSE_CACHE_DIR", &c.CacheDir)

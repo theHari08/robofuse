@@ -1,6 +1,7 @@
 {
   "_comment": "robofuse example configuration — not exhaustive; see Config struct for all available keys",
   "token": "YOUR_RD_API_TOKEN",
+  "torbox_api_key": "",
 
   "_directories": "Output and cache directories",
   "output_dir": "./library",

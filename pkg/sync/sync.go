@@ -29,6 +29,7 @@ import (
 	"github.com/robofuse/robofuse/pkg/retry"
 	"github.com/robofuse/robofuse/pkg/strm"
 	"github.com/robofuse/robofuse/pkg/tmdb"
+	"github.com/robofuse/robofuse/pkg/torbox"
 	"github.com/robofuse/robofuse/pkg/tvmaze"
 	"github.com/rs/zerolog"
 	"github.com/sourcegraph/conc/pool"
@@ -39,6 +40,7 @@ import (
 // Service orchestrates the entire sync process
 type Service struct {
 	rd            *realdebrid.Client
+	tb            *torbox.Client
 	repairService *repair.Service
 	strmService   *strm.Service
 	retryQueue    *retry.Queue
@@ -56,20 +58,26 @@ type Service struct {
 
 // New creates a new sync service
 func New(cfg *config.Config) *Service {
-	rd := realdebrid.New(cfg)
-
 	// Ensure cache directory exists
 	os.MkdirAll(cfg.CacheDir, 0755)
 
 	svc := &Service{
-		rd:            rd,
-		repairService: repair.New(rd, cfg),
-		strmService:   strm.New(cfg),
-		retryQueue:    retry.New(cfg.RetryQueueFile),
-		config:        cfg,
-		logger:        logger.New("sync"),
-		downloadMap:   make(map[string]*realdebrid.Download),
-		tvmazeClient:  tvmaze.New(),
+		strmService:  strm.New(cfg),
+		retryQueue:   retry.New(cfg.RetryQueueFile),
+		config:       cfg,
+		logger:       logger.New("sync"),
+		downloadMap:  make(map[string]*realdebrid.Download),
+		tvmazeClient: tvmaze.New(),
+	}
+
+	if cfg.HasRealDebrid() {
+		rd := realdebrid.New(cfg)
+		svc.rd = rd
+		svc.repairService = repair.New(rd, cfg)
+	}
+
+	if cfg.HasTorBox() {
+		svc.tb = torbox.New(cfg)
 	}
 
 	if cfg.TMDBAPIKey != "" {
@@ -118,18 +126,26 @@ func (s *Service) Run(ctx context.Context, dryRun bool) (*RunResult, error) {
 
 	s.logger.Debug().Msg("Starting sync...")
 
-	// Step 1: Fetch all torrents
-	s.logger.Debug().Msg("Fetching torrents...")
-	downloaded, dead, err := s.rd.GetTorrents(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("fetching torrents: %w", err)
+	var downloaded []*realdebrid.Torrent
+	var dead []*realdebrid.Torrent
+	var downloads []*realdebrid.Download
+
+	// Step 1: Fetch all Real-Debrid torrents
+	if s.rd != nil {
+		s.logger.Debug().Msg("Fetching Real-Debrid torrents...")
+		rdDownloaded, rdDead, err := s.rd.GetTorrents(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("fetching Real-Debrid torrents: %w", err)
+		}
+		downloaded = append(downloaded, rdDownloaded...)
+		dead = append(dead, rdDead...)
 	}
 	result.TorrentsDownloaded = len(downloaded)
 	result.TorrentsDead = len(dead)
 	result.TorrentsTotal = result.TorrentsDownloaded + result.TorrentsDead
 
 	// Step 1b: Populate original filenames for better folder naming
-	if !dryRun {
+	if s.rd != nil && !dryRun {
 		s.rd.PopulateOriginalFilenames(ctx, downloaded)
 	}
 
@@ -140,7 +156,7 @@ func (s *Service) Run(ctx context.Context, dryRun bool) (*RunResult, error) {
 	}
 
 	// Step 2: Process retry queue (cross-cycle retries)
-	if !dryRun {
+	if s.rd != nil && !dryRun {
 		retryStats := s.processRetryQueue(ctx, downloaded)
 		if retryStats.Succeeded > 0 {
 			s.logger.Info().
@@ -157,16 +173,20 @@ func (s *Service) Run(ctx context.Context, dryRun bool) (*RunResult, error) {
 	}
 
 	// Step 3: Repair dead torrents if enabled
-	if s.config.RepairTorrents && len(dead) > 0 {
+	if s.rd != nil && s.repairService != nil && s.config.RepairTorrents && len(dead) > 0 {
 		s.logger.Debug().Int("count", len(dead)).Msg("Repairing dead torrents...")
 		repaired, _ := s.repairService.RepairTorrents(ctx, dead, dryRun)
 		result.TorrentsRepaired = repaired
 
 		// Re-fetch torrents after repair
 		if repaired > 0 && !dryRun {
-			downloaded, _, err = s.rd.GetTorrents(ctx)
+			rdDownloaded, _, err := s.rd.GetTorrents(ctx)
 			if err != nil {
 				s.logger.Warn().Err(err).Msg("Failed to re-fetch torrents after repair")
+			} else {
+				downloaded = rdDownloaded
+				result.TorrentsDownloaded = len(downloaded)
+				result.TorrentsTotal = result.TorrentsDownloaded + result.TorrentsDead
 			}
 		}
 	}
@@ -177,17 +197,36 @@ func (s *Service) Run(ctx context.Context, dryRun bool) (*RunResult, error) {
 		return result, ctx.Err()
 	}
 
-	// Step 4: Fetch all downloads
-	s.logger.Debug().Msg("Fetching downloads...")
-	downloads, err := s.rd.GetDownloads(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("fetching downloads: %w", err)
+	// Step 4: Fetch all Real-Debrid downloads
+	if s.rd != nil {
+		s.logger.Debug().Msg("Fetching Real-Debrid downloads...")
+		rdDownloads, err := s.rd.GetDownloads(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("fetching Real-Debrid downloads: %w", err)
+		}
+		downloads = append(downloads, rdDownloads...)
 	}
 
 	if ctx.Err() != nil {
 		s.logger.Info().Msg("Cancelled after download fetch — saving progress")
 		s.strmService.SaveTracking()
 		return result, ctx.Err()
+	}
+
+	// Step 4b: Fetch TorBox ready torrents/files and merge them into the same
+	// internal torrent/download maps so both providers write into one library.
+	if s.tb != nil {
+		s.logger.Debug().Msg("Fetching TorBox library...")
+		tbSnapshot, err := s.tb.GetLibrary(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("fetching TorBox library: %w", err)
+		}
+		downloaded = append(downloaded, tbSnapshot.Torrents...)
+		for _, d := range tbSnapshot.Downloads {
+			downloads = append(downloads, d)
+		}
+		result.TorrentsDownloaded = len(downloaded)
+		result.TorrentsTotal = result.TorrentsDownloaded + result.TorrentsDead
 	}
 
 	result.DownloadsTotal = len(downloads)
@@ -281,8 +320,8 @@ func (s *Service) Run(ctx context.Context, dryRun bool) (*RunResult, error) {
 		Dur("duration", result.Duration).
 		Msg("Sync completed")
 
-	// Refresh expiring links (works in both manual and watch mode)
-	if !dryRun && ctx.Err() == nil {
+	// Refresh expiring Real-Debrid links (TorBox requestdl permalinks do not need this).
+	if s.rd != nil && !dryRun && ctx.Err() == nil {
 		interval := time.Duration(s.config.WatchModeInterval) * time.Second
 		s.refreshExpiringLinks(ctx, interval, result, &mu)
 	}
@@ -361,6 +400,9 @@ func (s *Service) refreshExpiringLinks(ctx context.Context, interval time.Durati
 	for _, tracking := range expiredFiles {
 		if ctx.Err() != nil {
 			break
+		}
+		if strings.HasPrefix(tracking.Link, "torbox://") {
+			continue
 		}
 
 		// Unrestrict the original link to get a fresh download URL
